@@ -1548,11 +1548,11 @@ function getCharWithLFW(char) {
     const showLFW = document.getElementById('show-lfw').checked;
     const entry = stmts.getCharData(char)
 
-    if (showLFW && !!entry && entry.LFW) {
+    if (showLFW && !!entry && !!entry.LFW) {
         return `<span>${char}${toHtmlSupTag(entry.LFW)}</span>`;
     }
     const showFourCorner = document.getElementById('show-fourcorner').checked;
-    return (!showFourCorner || !entry.LFW) ? `<span>${char}<span>` : "";
+    return !showFourCorner && (!entry.LFW || !showLFW) ? `<span>${char}<span>` : "";
 }
 
 // get the four-corner with superscript
@@ -1562,8 +1562,8 @@ function getCharWithFourCode(char) {
     const showFourCorner = document.getElementById('show-fourcorner').checked;
     const entry = stmts.getCharData(char)
 
-    if (showFourCorner && !!entry && entry.fourCode) {
-        const delimiter = showLFW ? "´" : char;
+    if (showFourCorner && !!entry && !!entry.fourCode) {
+        const delimiter = showLFW && !!entry.LFW ? "´" : char;
         return `<span>${delimiter}${toHtmlSupTag(entry.fourCode)}</span>`;
     }
     return "";
