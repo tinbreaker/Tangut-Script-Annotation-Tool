@@ -24,8 +24,33 @@ let db, stmts;
         // This avoids recompiling the SQL string for every single lookup.
         stmts = (() => {
             const _instances = {
-                word: db.prepare('SELECT * FROM WORD_DATA WHERE word LIKE ? LIMIT ?'),
+                wordLike: db.prepare('SELECT * FROM WORD_DATA WHERE word LIKE ? LIMIT ?'),
+                wordExact: db.prepare('SELECT * FROM WORD_DATA WHERE word = ? LIMIT ?'),
+                wordPrefix: db.prepare(
+                    'SELECT * FROM WORD_DATA WHERE word >= ? AND word < ? ORDER BY rowid LIMIT ?'
+                ),
                 char: db.prepare('SELECT * FROM CHARACTER_DATA WHERE character = ? LIMIT ?')
+            };
+            let _lookupCache = null;
+
+            const _hasLikeSpecialCharacters = (value) => /[%_]/u.test(value);
+            // Keep LIKE for ASCII text because SQLite's default LIKE folds ASCII case.
+            const _hasAsciiLetters = (value) => /[A-Za-z]/u.test(value);
+
+            // SQLite's BINARY collation orders valid UTF-8 strings by code point.
+            // Return an exclusive upper bound for a literal prefix, or null when
+            // the prefix has no representable successor.
+            const _getPrefixUpperBound = (prefix) => {
+                const codePoints = [...prefix].map(char => char.codePointAt(0));
+                for (let i = codePoints.length - 1; i >= 0; i--) {
+                    if (codePoints[i] < 0x10FFFF) {
+                        return String.fromCodePoint(
+                            ...codePoints.slice(0, i),
+                            codePoints[i] + 1
+                        );
+                    }
+                }
+                return null;
             };
 
             // convert snake case into camel case.
@@ -58,6 +83,21 @@ let db, stmts;
                     return results;
                 };
 
+            const _getCached = (kind, key, query) => {
+                if (!_lookupCache) {
+                    return query();
+                }
+
+                const cache = _lookupCache[kind];
+                if (cache.has(key)) {
+                    return cache.get(key);
+                }
+
+                const result = query();
+                cache.set(key, result);
+                return result;
+            };
+
             // --- Public API ---
             // open as 'stmts'
         return {
@@ -67,19 +107,34 @@ let db, stmts;
                  * @param {int} limit - limit count for getting data
                  */
                 getWordData(searchWord, limit = 1) {
-                    const stmt = _instances.word;
-                    // LIKE statement
                     const lim = limit > 0 ? limit : 1;
-                    stmt.bind([`${searchWord}`, lim]);
-                    const results = _fetchAndReset(stmt);
-                    if (lim == 1) {
-                        if (!!results && results.length > 0) {
-                            return results[0];
-                        } else{
-                            return null;
+                    const value = String(searchWord);
+                    const cacheKey = JSON.stringify([value, lim]);
+
+                    return _getCached('word', cacheKey, () => {
+                        const prefix = value.endsWith('%') ? value.slice(0, -1) : '';
+                        let stmt = _instances.wordLike;
+                        let params = [value, lim];
+
+                        if (
+                            prefix &&
+                            !_hasLikeSpecialCharacters(prefix) &&
+                            !_hasAsciiLetters(prefix)
+                        ) {
+                            const upperBound = _getPrefixUpperBound(prefix);
+                            if (upperBound !== null) {
+                                stmt = _instances.wordPrefix;
+                                params = [prefix, upperBound, lim];
+                            }
+                        } else if (!_hasLikeSpecialCharacters(value) && !_hasAsciiLetters(value)) {
+                            stmt = _instances.wordExact;
+                            params = [value, lim];
                         }
-                    }
-                    return results;
+
+                        stmt.bind(params);
+                        const results = _fetchAndReset(stmt);
+                        return lim === 1 ? results[0] || null : results;
+                    });
                 },
 
                 /**
@@ -88,18 +143,27 @@ let db, stmts;
                  * @param {int} limit - limit count for getting data
                  */
                 getCharData(char, limit = 1) {
-                    const stmt = _instances.char;
                     const lim = limit > 0 ? limit : 1;
-                    stmt.bind([char, lim]);
-                    const results = _fetchAndReset(stmt);
-                    if (lim == 1) {
-                        if (!!results && results.length > 0) {
-                            return results[0];
-                        } else {
-                            return null;
-                        }
-                    }
-                    return results;
+                    const value = String(char);
+                    const cacheKey = JSON.stringify([value, lim]);
+
+                    return _getCached('char', cacheKey, () => {
+                        const stmt = _instances.char;
+                        stmt.bind([value, lim]);
+                        const results = _fetchAndReset(stmt);
+                        return lim === 1 ? results[0] || null : results;
+                    });
+                },
+
+                beginBatch() {
+                    _lookupCache = {
+                        word: new Map(),
+                        char: new Map()
+                    };
+                },
+
+                endBatch() {
+                    _lookupCache = null;
                 },
 
                 // free method
@@ -560,25 +624,30 @@ function generate() {
         return;
     }
 
-    const lang = document.querySelector('input[name="lang"]:checked').value.toUpperCase();
-    const readingSystem = document.querySelector('input[name="reading"]:checked').value;
-    const outputFormat = document.querySelector('input[name="format"]:checked').value;
+    stmts?.beginBatch();
+    try {
+        const lang = document.querySelector('input[name="lang"]:checked').value.toUpperCase();
+        const readingSystem = document.querySelector('input[name="reading"]:checked').value;
+        const outputFormat = document.querySelector('input[name="format"]:checked').value;
         
-    const lines = inputText.split('<br/>');
-    const outputs = lines
-        .map(line => line.trim())
-        .filter(line => line)
-        .map(line => generateFormattedOutput(line, lang, readingSystem, outputFormat));
+        const lines = inputText.split('<br/>');
+        const outputs = lines
+            .map(line => line.trim())
+            .filter(line => line)
+            .map(line => generateFormattedOutput(line, lang, readingSystem, outputFormat));
 
-    const field = document.getElementById('output-text');
-    field.innerHTML = `<p>${outputs.join('')}</p>`;
-    // show Field Clear Button
-    updateFieldClearState(field);
-    
-    // 计算并输出总用时
-    const endTime = performance.now();
-    const totalTime = endTime - startTime;
-    console.log(`处理完成，总用时: ${totalTime.toFixed(2)}ms`);
+        const field = document.getElementById('output-text');
+        field.innerHTML = `<p>${outputs.join('')}</p>`;
+        // show Field Clear Button
+        updateFieldClearState(field);
+
+        // 计算并输出总用时
+        const endTime = performance.now();
+        const totalTime = endTime - startTime;
+        console.log(`处理完成，总用时: ${totalTime.toFixed(2)}ms`);
+    } finally {
+        stmts?.endBatch();
+    }
 }
 
 function generateFormattedOutput(chars, lang, readingSystem, outputFormat) {
@@ -668,10 +737,12 @@ function generateTypstOutput(chars, lang, readingSystem) {
                 // 检查是否是词组
                 if (!!entry) {
                     reading = readingSystem === 'GX' ? entry.GX : entry.GHC;
-                    reading = reading.replace(/[\[\]]/g, '');
+                    reading = reading ? reading.replace(/[\[\]]/g, '') : part;
                 } else {
                     entry = stmts.getCharData(part);
-                    reading = readingSystem === 'GX' ? entry.GX : entry.GHC;
+                    reading = entry
+                        ? (readingSystem === 'GX' ? entry.GX : entry.GHC) || part
+                        : part;
                 }
                 return idx < parts.length - 1 ? 
                     `${reading || ''}${connectors[idx]}` : (reading || '');
@@ -772,12 +843,12 @@ function generateObsidianOutput(chars, lang, readingSystem) {
                 // 检查是否是词组
                 if (!!entry) {
                     reading = readingSystem === 'GX' ? entry.GX : entry.GHC;
-                    reading = reading.replace(/[\[\]]/g, '');
+                    reading = reading ? reading.replace(/[\[\]]/g, '') : part;
                 } else {
                     entry = stmts.getCharData(part);
-                    if (!!entry) {
-                        reading = readingSystem === 'GX' ? entry.GX : entry.GHC;
-                    }
+                    reading = entry
+                        ? (readingSystem === 'GX' ? entry.GX : entry.GHC) || part
+                        : part;
                 }
                 return idx < parts.length - 1 ? 
                     `${reading || ''}${connectors[idx]}` : (reading || '');
@@ -1035,12 +1106,12 @@ function getConnectedReading(char, readingSystem) {
         let entry = stmts.getWordData(part)
         if (!!entry) {
             reading = readingSystem === 'GX' ? entry.GX : entry.GHC;
-            reading = reading.replace(/[\[\]]/g, '');
+            reading = reading ? reading.replace(/[\[\]]/g, '') : part;
         } else {
             entry = stmts.getCharData(part)
-            if (!!entry) {
-                reading = readingSystem === 'GX' ? entry.GX : entry.GHC;
-            }
+            reading = entry
+                ? (readingSystem === 'GX' ? entry.GX : entry.GHC) || part
+                : part;
         }
         return idx < parts.length - 1 ? 
             `${reading || ''}${connectors[idx]}` : (reading || '');
@@ -1547,6 +1618,10 @@ function getCharWithLFW(char) {
     // 检查是否启用LFW编号显示
     const showLFW = document.getElementById('show-lfw').checked;
     const entry = stmts.getCharData(char)
+
+    if (!entry) {
+        return char;
+    }
 
     if (showLFW && !!entry && !!entry.LFW) {
         return `<span>${char}${toHtmlSupTag(entry.LFW)}</span>`;
